@@ -65,6 +65,7 @@ const defaultConnectOptions: IClientOptions = {
 	subscribeBatchSize: null,
 	writeCache: true,
 	timerVariant: 'auto',
+	maxInflightMessages: 10,
 }
 
 export type BaseMqttProtocol =
@@ -187,6 +188,11 @@ export interface IClientOptions extends ISecureClientOptions {
 	 * a Store for the outgoing packets
 	 */
 	outgoingStore?: IStore
+
+	/**
+	 * maximum number of inflight messages (during outstore processing)
+	 */
+	maxInflightMessages?: number
 
 	/** Enable/Disable queue for QoS 0 packets */
 	queueQoSZero?: boolean
@@ -2280,10 +2286,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const startStreamProcess = () => {
 			let outStore = this.outgoingStore.createStream()
 
+			// Define the maximum number of messages to keep in-flight.
+			const maxInflightMessages = this.options.maxInflightMessages || 10
+			let inflightCount = 0
+			let storeStreamEnded = false
+
 			/** destroy the outgoing store stream */
 			const remove = () => {
-				outStore.destroy()
-				outStore = null
+				if (outStore) {
+					outStore.destroy()
+					outStore = null
+				}
 				this._flushStoreProcessingQueue()
 				clearStoreProcessing()
 			}
@@ -2294,6 +2307,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this._packetIdsDuringStoreProcessing = {}
 			}
 
+			/**
+			 * checks if the store processing is complete (all messages have been
+			 * acknowledged) and emits the final connect event.
+			 */
+			const checkCompletion = () => {
+				if (storeStreamEnded && inflightCount === 0) {
+					this.log(
+						'outgoing store stream ended and all inflight messages acknowledged',
+					)
+					this.removeListener('close', remove)
+					clearStoreProcessing()
+					this._invokeAllStoreProcessingQueue()
+					this.emit('connect', packet)
+				}
+			}
+
 			this.once('close', remove)
 			outStore.on('error', (err) => {
 				clearStoreProcessing()
@@ -2302,82 +2331,89 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this.emit('error', err)
 			})
 
-			/** Read next packet in outgoing store and send it */
+			/**
+			 * Reads from the store and sends packets (respecting
+			 * maxInflightMessages)
+			 */
 			const storeDeliver = () => {
 				// edge case, we wrapped this twice
-				if (!outStore) {
+				if (storeStreamEnded) {
 					return
 				}
 
-				const packet2 = outStore.read(1)
+				// Send packets until the window is full or the store is empty.
+				while (inflightCount < maxInflightMessages) {
+					const packet2 = outStore.read(1)
 
-				let cb: PacketCallback
+					if (!packet2) {
+						// stop and wait for the 'readable' event to trigger this function
+						// again when data is available
+						break
+					}
 
-				if (!packet2) {
-					// read when data is available in the future
-					outStore.once('readable', storeDeliver)
-					return
-				}
+					// Skip already processed store packets
+					if (
+						this._packetIdsDuringStoreProcessing[packet2.messageId]
+					) {
+						continue
+					}
 
-				this._storeProcessing = true
+					// Avoid unnecessary stream read operations when disconnected
+					if (this.disconnecting || this.reconnectTimer) {
+						if (outStore.destroy) {
+							outStore.destroy()
+						}
+						break
+					}
 
-				// Skip already processed store packets
-				if (this._packetIdsDuringStoreProcessing[packet2.messageId]) {
-					storeDeliver()
-					return
-				}
+					if (!this.messageIdProvider.register(packet2.messageId)) {
+						this.log(
+							'messageId: %d has already used.',
+							packet2.messageId,
+						)
+						continue
+					}
 
-				// Avoid unnecessary stream read operations when disconnected
-				if (!this.disconnecting && !this.reconnectTimer) {
-					cb = this.outgoing[packet2.messageId]
+					this._storeProcessing = true
+
+					const cb = this.outgoing[packet2.messageId]
 						? this.outgoing[packet2.messageId].cb
 						: null
+
+					++inflightCount
 					this.outgoing[packet2.messageId] = {
 						volatile: false,
-						cb(err, status) {
-							// Ensure that the original callback passed in to publish gets invoked
+						cb: (err, status) => {
+							// Ensure that the original callback passed in to publish gets invoked.
 							if (cb) {
 								cb(err, status)
 							}
+
+							--inflightCount
+
+							// Check if the entire process is complete
+							checkCompletion()
 
 							storeDeliver()
 						},
 					}
 					this._packetIdsDuringStoreProcessing[packet2.messageId] =
 						true
-					if (this.messageIdProvider.register(packet2.messageId)) {
-						this._sendPacket(packet2, undefined, undefined, true)
-					} else {
-						this.log(
-							'messageId: %d has already used.',
-							packet2.messageId,
-						)
-					}
-				} else if (outStore.destroy) {
-					outStore.destroy()
+					this._sendPacket(packet2, undefined, undefined, true)
 				}
 			}
 
 			outStore.on('end', () => {
-				let allProcessed = true
-				for (const id in this._packetIdsDuringStoreProcessing) {
-					if (!this._packetIdsDuringStoreProcessing[id]) {
-						allProcessed = false
-						break
-					}
-				}
-				this.removeListener('close', remove)
-				if (allProcessed) {
-					clearStoreProcessing()
-					this._invokeAllStoreProcessingQueue()
-					this.emit('connect', packet)
-				} else {
-					startStreamProcess()
-				}
+				storeStreamEnded = true
+				// Check for completion in case the store was empty or all messages
+				// were acknowledged by the time the stream ended
+				checkCompletion()
 			})
-			storeDeliver()
+
+			outStore.on('readable', storeDeliver)
 		}
-		// start flowing
+
+		// Start the process of streaming from the outgoing store.
 		startStreamProcess()
 	}
 
