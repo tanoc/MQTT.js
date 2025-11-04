@@ -19,6 +19,7 @@ import clone from 'rfdc/default'
 import _debug from 'debug'
 import type { ClientOptions } from 'ws'
 import { type ClientRequestArgs } from 'http'
+import type { CommonConnectionOptions } from 'node:tls'
 import * as validations from './validations'
 import Store, { type IStore } from './store'
 import handlePacket from './handlers'
@@ -108,7 +109,7 @@ export interface ISecureClientOptions {
 	/**
 	 * optional alpn's
 	 */
-	ALPNProtocols?: string[] | Buffer[] | Uint8Array[] | Buffer | Uint8Array
+	ALPNProtocols?: CommonConnectionOptions['ALPNProtocols']
 }
 
 export type AckHandler = (
